@@ -1,0 +1,177 @@
+//Punto 3
+#include <stdint.h>
+#include <stdio.h>
+#include <math.h>
+#include "driver/spi_master.h"
+#include "driver/adc.h"
+#include "driver/uart.h"
+#include "esp_timer.h"
+#include "esp_err.h"
+
+#define PIN_MOSI  23
+#define PIN_MISO  19
+#define PIN_SCK   18
+#define PIN_CS     5
+
+#define CMD_WRITE  0x00
+#define CMD_READ   0x03
+
+#ifndef M_PI
+#define M_PI 3.14159265358979f
+#endif
+
+#define GEOFONO_CH      ADC1_CHANNEL_6
+#define ADC_VREF_V      3.3f
+#define ADC_MAX_RAW     4095
+#define V_UMBRAL_ALTO   1.4f
+#define V_UMBRAL_BAJO   0.9f
+#define WIPER_N_ALTO    95
+#define WIPER_N_BAJO    42
+
+#define MCP4132_R_AB    10000.0f
+#define MCP4132_R_W       75.0f
+#define FILTER_C        100e-9f
+#define MCP4132_N_MAX   128
+#define REG_WIPER0 0x00
+
+static spi_device_handle_t mcp4132_dev;
+static volatile bool sample_flag = false;
+
+void spi_bus_init(void)
+{
+    spi_bus_config_t bus = {
+        .mosi_io_num   = PIN_MOSI,
+        .miso_io_num   = PIN_MISO,
+        .sclk_io_num   = PIN_SCK,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+    };
+    spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO);
+
+    spi_device_interface_config_t dev = {
+        .mode           = 0,        
+        .clock_speed_hz = 1000000,
+        .spics_io_num   = PIN_CS,
+        .queue_size     = 1,
+    };
+    spi_bus_add_device(SPI2_HOST, &dev, &mcp4132_dev);
+}
+
+void mcp4132_write_register(uint8_t address, uint8_t value)
+{
+    uint8_t tx[2] = {
+        ((address & 0x0F) << 4) | (CMD_WRITE << 2),
+        value
+    };
+    uint8_t rx[2];
+
+    spi_transaction_t t = {
+        .length    = 16,
+        .tx_buffer = tx,
+        .rx_buffer = rx,
+    };
+    spi_device_polling_transmit(mcp4132_dev, &t);
+}
+
+uint16_t mcp4132_read_register(uint8_t address)
+{
+    uint8_t tx[2] = {
+        ((address & 0x0F) << 4) | (CMD_READ << 2),
+        0x00   
+    };
+    uint8_t rx[2] = {0, 0};
+
+    spi_transaction_t t = {
+        .length    = 16,
+        .tx_buffer = tx,
+        .rx_buffer = rx,
+    };
+    spi_device_polling_transmit(mcp4132_dev, &t);
+
+    return (uint16_t)(((rx[0] & 0x01) << 8) | rx[1]);  
+}
+//Punto 4
+
+esp_err_t mcp4132_set_wiper(uint8_t n)
+{
+    if (n > MCP4132_N_MAX) return ESP_ERR_INVALID_ARG;
+    mcp4132_write_register(REG_WIPER0, n);
+    return ESP_OK;
+}
+
+esp_err_t mcp4132_set_cutoff_frequency(float fc_hz)
+{
+    float rwb = 1.0f / (2.0f * (float)M_PI * fc_hz * FILTER_C);
+    int n = (int)roundf((rwb - MCP4132_R_W) * 128.0f / MCP4132_R_AB);
+    if (n < 0) n = 0;
+    if (n > MCP4132_N_MAX) n = MCP4132_N_MAX;
+    return mcp4132_set_wiper((uint8_t)n);
+}
+
+//Punto 5
+static void timer_1khz_cb(void *arg)
+{
+    sample_flag = true;
+}
+
+void app_main(void)
+{
+    adc1_config_width(ADC_WIDTH_BIT_12);
+    adc1_config_channel_atten(GEOFONO_CH, ADC_ATTEN_DB_11);
+
+    const uart_config_t uart_cfg = {
+        .baud_rate  = 115200,
+        .data_bits  = UART_DATA_8_BITS,
+        .parity     = UART_PARITY_DISABLE,
+        .stop_bits  = UART_STOP_BITS_1,
+        .flow_ctrl  = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_APB,
+    };
+    uart_param_config(UART_NUM_0, &uart_cfg);
+    uart_driver_install(UART_NUM_0, 2048, 512, 0, NULL, 0);
+
+    spi_bus_init();
+
+    esp_timer_handle_t timer;
+    const esp_timer_create_args_t timer_args = {
+        .callback = timer_1khz_cb,
+        .name     = "geofono_1khz",
+    };
+    esp_timer_create(&timer_args, &timer);
+    esp_timer_start_periodic(timer, 1000);
+
+    uint8_t wiper_n = 64;
+    mcp4132_set_wiper(wiper_n);
+
+    char msg[80];
+    int  len;
+
+    while (1) {
+        if (!sample_flag) continue;
+        sample_flag = false;
+
+        int   raw     = adc1_get_raw(GEOFONO_CH);
+        float voltage = (raw / (float)ADC_MAX_RAW) * ADC_VREF_V;
+
+        len = snprintf(msg, sizeof(msg), "%.4f\r\n", voltage);
+        uart_write_bytes(UART_NUM_0, msg, len);
+
+        uint8_t nuevo_n = wiper_n;
+
+        if (voltage > V_UMBRAL_ALTO) {
+            nuevo_n = WIPER_N_ALTO;
+        } else if (voltage < V_UMBRAL_BAJO) {
+            nuevo_n = WIPER_N_BAJO;
+        }
+
+        if (nuevo_n != wiper_n) {
+            wiper_n = nuevo_n;
+            mcp4132_set_wiper(wiper_n);
+
+            len = snprintf(msg, sizeof(msg),
+                           ">> Wiper actualizado: N = %u | V = %.4f V\r\n",
+                           wiper_n, voltage);
+            uart_write_bytes(UART_NUM_0, msg, len);
+        }
+    }
+}
